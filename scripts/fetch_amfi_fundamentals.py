@@ -10,22 +10,24 @@ Schemes are keyed by a normalised name (see norm_name). The web page uses the SA
 the two in sync if you ever change it.
 """
 import datetime as dt, json, os, re, sys, time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error, urllib.parse, urllib.request
 
 BASE = "https://www.amfiindia.com"
 OUT_FILE = os.environ.get("OUT_FILE", "amfi-fundamentals.json")
 AUM_UNIT_DIVISOR = float(os.environ.get("AUM_UNIT_DIVISOR", "100"))   # AMFI reports rupees in lakh; /100 = crore
-MAX_TER_MONTHS = int(os.environ.get("MAX_TER_MONTHS", "4"))
+MAX_TER_MONTHS = int(os.environ.get("MAX_TER_MONTHS", "3"))
+MAX_MF_ID = int(os.environ.get("MAX_MF_ID", "250"))   # AMC ids are small numbers (360 ONE is 62)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
 
 
-def get(path, params=None, referer=""):
+def get(path, params=None, referer="", tries=4):
     url = BASE + path + ("?" + urllib.parse.urlencode(params) if params else "")
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json, text/plain, */*",
                                                "Referer": BASE + "/" + referer})
     last = None
-    for attempt in range(4):
+    for attempt in range(tries):
         try:
             with urllib.request.urlopen(req, timeout=90) as r:
                 return json.loads(r.read().decode("utf-8", "ignore"))
@@ -156,6 +158,38 @@ def list_items(data):
     return data if isinstance(data, list) else []
 
 
+def parse_ter(data):
+    """-> [(key, {name, regular, direct}, (reg_hit, direct_hit))] for every scheme with a usable expense ratio."""
+    out = []
+    for d in walk(data):
+        nk = name_key(d)
+        if not nk:
+            continue
+        reg, direct = pick_ter(d)
+        if reg is None and direct is None:
+            continue
+        out.append((full_key(d, nk), {"name": d[nk].strip(), "regular": reg and reg[1], "direct": direct and direct[1]}, (reg, direct)))
+    return out
+
+
+def ter_for_month(month, ref):
+    path, base = "/api/populate-te-rdata-revised", {"Month": month, "strCat": "-1", "strType": "-1"}
+    recs = parse_ter(get(path, {**base, "MF_ID": "All"}, ref))
+    if len(recs) >= 300:
+        return recs
+    # AMFI answers "All" with only the first AMC (360 ONE), so ask for each AMC one by one
+    print(f"TER {month}: 'All' gave only {len(recs)} schemes; asking AMC ids 1-{MAX_MF_ID} one by one")
+
+    def one(i):
+        try:
+            return parse_ter(get(path, {**base, "MF_ID": str(i)}, ref, tries=2))
+        except Exception:
+            return []
+    with ThreadPoolExecutor(8) as pool:
+        lists = list(pool.map(one, range(1, MAX_MF_ID + 1)))
+    return [r for lst in lists for r in lst]
+
+
 def fetch_ter():
     """Newest month first; a scheme missing from the newest month (AMCs file late) is filled from an earlier one."""
     ref = "ter-of-mf-schemes"
@@ -173,28 +207,17 @@ def fetch_ter():
     months = sorted(set(months), reverse=True)[:MAX_TER_MONTHS]
     merged, newest = {}, None
     for _, _, month in months:
-        data = get("/api/populate-te-rdata-revised", {"MF_ID": "All", "Month": month, "strCat": "-1", "strType": "-1"}, ref)
-        found, added, shown, used = 0, 0, False, {}
-        for d in walk(data):
-            nk = name_key(d)
-            if not nk:
-                continue
-            if not shown:
-                print(f"TER {month} first record (full):", json.dumps(d)[:1800])
-                shown = True
-            reg, direct = pick_ter(d)
-            if reg is None and direct is None:
-                continue
-            found += 1
+        recs = ter_for_month(month, ref)
+        added, used = 0, {}
+        for key, rec, (reg, direct) in recs:
             for who, hit in (("regular", reg), ("direct", direct)):
                 if hit:
                     used[who + ":" + hit[2]] = used.get(who + ":" + hit[2], 0) + 1
-            key = full_key(d, nk)
             if key not in merged:
-                merged[key] = {"name": d[nk].strip(), "regular": reg and reg[1], "direct": direct and direct[1], "month": month}
+                merged[key] = {**rec, "month": month}
                 added += 1
-        print(f"TER {month}: {found} usable schemes, {added} new; fields used: {used}")
-        if found and newest is None:
+        print(f"TER {month}: {len(recs)} usable schemes, {added} new; fields used: {used}")
+        if recs and newest is None:
             newest = month
     return newest, merged
 
