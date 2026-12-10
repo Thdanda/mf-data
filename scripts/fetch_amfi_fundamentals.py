@@ -15,6 +15,7 @@ import urllib.error, urllib.parse, urllib.request
 BASE = "https://www.amfiindia.com"
 OUT_FILE = os.environ.get("OUT_FILE", "amfi-fundamentals.json")
 AUM_UNIT_DIVISOR = float(os.environ.get("AUM_UNIT_DIVISOR", "100"))   # AMFI reports rupees in lakh; /100 = crore
+MAX_TER_MONTHS = int(os.environ.get("MAX_TER_MONTHS", "4"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
 
@@ -156,37 +157,46 @@ def list_items(data):
 
 
 def fetch_ter():
+    """Newest month first; a scheme missing from the newest month (AMCs file late) is filled from an earlier one."""
     ref = "ter-of-mf-schemes"
     today = dt.date.today()
     fy_start = today.year if today.month >= 4 else today.year - 1
+    months = []
     for fy in (fy_start, fy_start - 1):
-        months = get("/api/populate-ter-month", {"year": f"{fy}-{fy + 1}"}, ref)
-        months = sorted(list_items(months), key=lambda m: (when(m), str(m.get("MonthNumber", ""))), reverse=True) if months else []
-        for m in months[:3]:
-            month = m.get("MonthNumber")
-            data = get("/api/populate-te-rdata-revised", {"MF_ID": "All", "Month": month, "strCat": "-1", "strType": "-1"}, ref)
-            out = {}
-            shown = False
-            used = {}
-            for d in walk(data):
-                nk = name_key(d)
-                if not nk:
-                    continue
-                if not shown:
-                    print("TER first record (full):", json.dumps(d)[:1800])
-                    shown = True
-                reg, direct = pick_ter(d)
-                if reg is None and direct is None:
-                    continue
-                for who, hit in (("regular", reg), ("direct", direct)):
-                    if hit:
-                        used[who + ":" + hit[2]] = used.get(who + ":" + hit[2], 0) + 1
-                out[full_key(d, nk)] = {"name": d[nk].strip(), "regular": reg and reg[1], "direct": direct and direct[1]}
-            if out:
-                print(f"TER: {len(out)} schemes for {month}; fields used: {used}")
-                return month, out
-            print(f"TER: no usable records for {month}. Response starts: {json.dumps(data)[:300]}")
-    return None, {}
+        try:
+            for m in list_items(get("/api/populate-ter-month", {"year": f"{fy}-{fy + 1}"}, ref)):
+                mm = re.match(r"^(\d\d)-(\d{4})$", str(m.get("MonthNumber", "")))
+                if mm:
+                    months.append((int(mm.group(2)), int(mm.group(1)), m["MonthNumber"]))
+        except Exception as e:
+            print(f"TER month list for {fy}-{fy + 1} failed: {e}")
+    months = sorted(set(months), reverse=True)[:MAX_TER_MONTHS]
+    merged, newest = {}, None
+    for _, _, month in months:
+        data = get("/api/populate-te-rdata-revised", {"MF_ID": "All", "Month": month, "strCat": "-1", "strType": "-1"}, ref)
+        found, added, shown, used = 0, 0, False, {}
+        for d in walk(data):
+            nk = name_key(d)
+            if not nk:
+                continue
+            if not shown:
+                print(f"TER {month} first record (full):", json.dumps(d)[:1800])
+                shown = True
+            reg, direct = pick_ter(d)
+            if reg is None and direct is None:
+                continue
+            found += 1
+            for who, hit in (("regular", reg), ("direct", direct)):
+                if hit:
+                    used[who + ":" + hit[2]] = used.get(who + ":" + hit[2], 0) + 1
+            key = full_key(d, nk)
+            if key not in merged:
+                merged[key] = {"name": d[nk].strip(), "regular": reg and reg[1], "direct": direct and direct[1], "month": month}
+                added += 1
+        print(f"TER {month}: {found} usable schemes, {added} new; fields used: {used}")
+        if found and newest is None:
+            newest = month
+    return newest, merged
 
 
 def fetch_aum():
@@ -200,6 +210,7 @@ def fetch_aum():
         for pr in sorted(periods or [], key=when, reverse=True)[:4]:
             data = get(p, {"strType": "Categorywise", "fyId": fy_id, "periodId": pr.get("id"), "MF_ID": "0"}, ref)
             out = {}
+            dupes = []
             shown = False
             used = {}
             for d in walk(data):
@@ -220,12 +231,18 @@ def fetch_aum():
                 if best is None:
                     continue
                 used[best[2]] = used.get(best[2], 0) + 1
-                out[full_key(d, nk)] = {"name": d[nk].strip(), "aum": round(best[1] / AUM_UNIT_DIVISOR, 2)}
+                key, val = full_key(d, nk), round(best[1] / AUM_UNIT_DIVISOR, 2)
+                if key in out:   # the same scheme listed more than once (for example one row per plan): add them up
+                    dupes.append((d[nk].strip(), out[key]["aum"], val))
+                    out[key]["aum"] = round(out[key]["aum"] + val, 2)
+                else:
+                    out[key] = {"name": d[nk].strip(), "aum": val}
             if not out:
                 print(f"AUM: no usable records for fy {fy_id} period {pr}. Response starts: {json.dumps(data)[:300]}")
             if out:
                 label = str(pr.get("period") or pr.get("title") or pr.get("id"))
                 print(f"AUM: {len(out)} schemes for {label}; field used: {used}")
+                print(f"AUM: {len(dupes)} rows shared a name with an earlier row and were added together. Examples (name, earlier, this row):", dupes[:8])
                 return label, out
     return None, {}
 
@@ -253,7 +270,7 @@ def main():
 
     schemes = {}
     for key, v in ter.items():
-        schemes.setdefault(key, {"name": v["name"]}).update({"ter_regular": v["regular"], "ter_direct": v["direct"]})
+        schemes.setdefault(key, {"name": v["name"]}).update({"ter_regular": v["regular"], "ter_direct": v["direct"], "ter_month": v["month"]})
     for key, v in aum.items():
         schemes.setdefault(key, {"name": v["name"]})["aum"] = v["aum"]
 
@@ -262,13 +279,15 @@ def main():
         ter_month = old.get("ter_month")
         for k, v in (old.get("schemes") or {}).items():
             if "ter_regular" in v or "ter_direct" in v:
-                schemes.setdefault(k, {"name": v.get("name")}).update({x: v.get(x) for x in ("ter_regular", "ter_direct")})
+                schemes.setdefault(k, {"name": v.get("name")}).update({x: v.get(x) for x in ("ter_regular", "ter_direct", "ter_month")})
     if not aum:
         aum_period = old.get("aum_period")
         for k, v in (old.get("schemes") or {}).items():
             if "aum" in v:
                 schemes.setdefault(k, {"name": v.get("name")})["aum"] = v["aum"]
 
+    with_ter = sum(1 for v in schemes.values() if "ter_regular" in v or "ter_direct" in v)
+    print(f"{with_ter} schemes have an expense ratio")
     both = sum(1 for v in schemes.values() if "aum" in v and ("ter_regular" in v or "ter_direct" in v))
     print(f"{len(schemes)} schemes in total, {both} with both AUM and TER")
     top = sorted((v for v in schemes.values() if "aum" in v), key=lambda v: -v["aum"])[:3]
