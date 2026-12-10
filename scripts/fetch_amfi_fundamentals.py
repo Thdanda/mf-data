@@ -10,7 +10,7 @@ Schemes are keyed by a normalised name (see norm_name). The web page uses the SA
 the two in sync if you ever change it.
 """
 import datetime as dt, json, os, re, sys, time
-import urllib.parse, urllib.request
+import urllib.error, urllib.parse, urllib.request
 
 BASE = "https://www.amfiindia.com"
 OUT_FILE = os.environ.get("OUT_FILE", "amfi-fundamentals.json")
@@ -28,10 +28,16 @@ def get(path, params=None, referer=""):
         try:
             with urllib.request.urlopen(req, timeout=90) as r:
                 return json.loads(r.read().decode("utf-8", "ignore"))
-        except Exception as e:
-            last = e
+        except urllib.error.HTTPError as e:
+            body = e.read()[:200].decode("utf-8", "ignore").replace("\n", " ")
+            last = f"HTTP {e.code} {e.reason} | {body}"
+            if e.code in (401, 403, 404):   # retrying will not help
+                break
             time.sleep(3 * (attempt + 1))
-    raise RuntimeError(f"{url} failed: {last}")
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"{url} -> {last}")
 
 
 def norm_name(n):
@@ -148,6 +154,7 @@ def fetch_ter():
             if out:
                 print(f"TER: {len(out)} schemes for {month}")
                 return month, out
+            print(f"TER: no usable records for {month}. Response starts: {json.dumps(data)[:300]}")
     return None, {}
 
 
@@ -181,6 +188,8 @@ def fetch_aum():
                     print("AUM sample record keys:", list(d.keys())[:14])
                     sample_printed = True
                 out[full_key(d, nk)] = {"name": d[nk].strip(), "aum": round(best[1] / AUM_UNIT_DIVISOR, 2)}
+            if not out:
+                print(f"AUM: no usable records for fy {fy_id} period {pr}. Response starts: {json.dumps(data)[:300]}")
             if out:
                 label = str(pr.get("period") or pr.get("title") or pr.get("id"))
                 print(f"AUM: {len(out)} schemes for {label}")
