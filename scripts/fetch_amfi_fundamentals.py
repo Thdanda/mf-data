@@ -95,6 +95,47 @@ def full_key(d, nk):
     return key
 
 
+
+def ter_priority(field):
+    """How much a TER column looks like the headline expense ratio (higher is better)."""
+    f = field.lower()
+    if any(w in f for w in ("brokerage", "6a", "gst", "levy", "levies", "year", "date", "code")):
+        return 0
+    if "total" in f or f in ("ter", "totalter"):
+        return 4
+    if "ter" in f and "base" not in f:
+        return 3
+    if "baseter" in f or "base_ter" in f:
+        return 2
+    if f == "ber":
+        return 1
+    return 0
+
+
+def pick_ter(d):
+    """AMFI marks Regular columns with an R_ prefix and Direct columns with D_."""
+    best = {"R": None, "D": None}
+    for k, v in d.items():
+        m = re.match(r"^([RD])_(.+)$", k)
+        x = to_num(v)
+        if not m or x is None or not (0 < x < 5):
+            continue
+        pri = ter_priority(m.group(2))
+        if pri and (best[m.group(1)] is None or pri > best[m.group(1)][0]):
+            best[m.group(1)] = (pri, x, k)
+    return best["R"], best["D"]
+
+
+def aum_leaves(o, path=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield from aum_leaves(v, f"{path}/{k}")
+    elif not isinstance(o, list):
+        x = to_num(o)
+        if x is not None:
+            yield path, x
+
+
 def when(item):
     """Sort key so the newest financial year / quarter wins, whatever the ids look like."""
     text = " ".join(str(v) for v in item.values()).lower() if isinstance(item, dict) else str(item).lower()
@@ -125,34 +166,24 @@ def fetch_ter():
             month = m.get("MonthNumber")
             data = get("/api/populate-te-rdata-revised", {"MF_ID": "All", "Month": month, "strCat": "-1", "strType": "-1"}, ref)
             out = {}
-            sample_printed = False
+            shown = False
+            used = {}
             for d in walk(data):
                 nk = name_key(d)
                 if not nk:
                     continue
-                reg = direct = None
-                for k, v in d.items():
-                    x = to_num(v)
-                    if x is None or not (0 < x < 5):
-                        continue
-                    kl = k.lower()
-                    pri = 2 if "total" in kl else 1 if ("ter" in kl or "expense" in kl) else 0
-                    if not pri:
-                        continue
-                    if "direct" in kl:
-                        if direct is None or pri > direct[0]:
-                            direct = (pri, x)
-                    elif "regular" in kl:
-                        if reg is None or pri > reg[0]:
-                            reg = (pri, x)
+                if not shown:
+                    print("TER first record (full):", json.dumps(d)[:1800])
+                    shown = True
+                reg, direct = pick_ter(d)
                 if reg is None and direct is None:
                     continue
-                if not sample_printed:
-                    print("TER sample record keys:", list(d.keys())[:14])
-                    sample_printed = True
+                for who, hit in (("regular", reg), ("direct", direct)):
+                    if hit:
+                        used[who + ":" + hit[2]] = used.get(who + ":" + hit[2], 0) + 1
                 out[full_key(d, nk)] = {"name": d[nk].strip(), "regular": reg and reg[1], "direct": direct and direct[1]}
             if out:
-                print(f"TER: {len(out)} schemes for {month}")
+                print(f"TER: {len(out)} schemes for {month}; fields used: {used}")
                 return month, out
             print(f"TER: no usable records for {month}. Response starts: {json.dumps(data)[:300]}")
     return None, {}
@@ -169,30 +200,32 @@ def fetch_aum():
         for pr in sorted(periods or [], key=when, reverse=True)[:4]:
             data = get(p, {"strType": "Categorywise", "fyId": fy_id, "periodId": pr.get("id"), "MF_ID": "0"}, ref)
             out = {}
-            sample_printed = False
+            shown = False
+            used = {}
             for d in walk(data):
                 nk = name_key(d)
                 if not nk:
                     continue
+                if not shown:
+                    print("AUM first record (full):", json.dumps(d)[:1800])
+                    shown = True
                 best = None
-                for k, v in d.items():
-                    x = to_num(v)
-                    if x is None or x <= 0 or not re.search(r"aum", k, re.I):
+                for path, x in aum_leaves({k: v for k, v in d.items() if isinstance(v, dict)}):
+                    if x <= 0 or "aum" not in path.lower():
                         continue
-                    pri = 2 if re.search(r"average|avg|aaum", k, re.I) else 1
-                    if best is None or pri > best[0]:
-                        best = (pri, x)
+                    pl = path.lower()
+                    pri = 3 if "excluding" in pl else 2 if "total" in pl else 1
+                    if best is None or (pri, x) > (best[0], best[1]):
+                        best = (pri, x, path)
                 if best is None:
                     continue
-                if not sample_printed:
-                    print("AUM sample record keys:", list(d.keys())[:14])
-                    sample_printed = True
+                used[best[2]] = used.get(best[2], 0) + 1
                 out[full_key(d, nk)] = {"name": d[nk].strip(), "aum": round(best[1] / AUM_UNIT_DIVISOR, 2)}
             if not out:
                 print(f"AUM: no usable records for fy {fy_id} period {pr}. Response starts: {json.dumps(data)[:300]}")
             if out:
                 label = str(pr.get("period") or pr.get("title") or pr.get("id"))
-                print(f"AUM: {len(out)} schemes for {label}")
+                print(f"AUM: {len(out)} schemes for {label}; field used: {used}")
                 return label, out
     return None, {}
 
