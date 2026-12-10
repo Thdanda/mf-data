@@ -15,7 +15,7 @@ STOCKS_URL = os.environ.get("STOCKS_URL", "https://jagadeeshkmanne.github.io/cap
 OUT_FILE = os.environ.get("OUT_FILE", "stock-fundamentals.json")
 MAP_FILE = os.environ.get("MAP_FILE", "symbol-map.json")
 MAX_STOCKS = int(os.environ.get("MAX_STOCKS", "0"))        # 0 = all
-SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "400"))  # new symbol look-ups per run
+SEARCH_LIMIT = int(os.environ.get("SEARCH_LIMIT", "1500"))  # new symbol look-ups per run
 WORKERS = int(os.environ.get("WORKERS", "6"))
 KEEP_DAYS = 30                                              # drop a stock not refreshed for this long
 TODAY = dt.datetime.now(dt.timezone.utc).date()
