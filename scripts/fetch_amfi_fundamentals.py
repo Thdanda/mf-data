@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Weekly job: AUM and expense ratio (TER) for every mutual fund scheme, straight from AMFI.
+
+Writes amfi-fundamentals.json in the repo root, which the web page reads when Kuvera has no data.
+
+  AUM  : AMFI "Average AUM - scheme wise" (quarterly, same for Regular and Direct plans)
+  TER  : AMFI "TER of MF Schemes" (monthly, separate Regular and Direct values)
+
+Schemes are keyed by a normalised name (see norm_name). The web page uses the SAME rule, so keep
+the two in sync if you ever change it.
+"""
+import datetime as dt, json, os, re, sys, time
+import urllib.parse, urllib.request
+
+BASE = "https://www.amfiindia.com"
+OUT_FILE = os.environ.get("OUT_FILE", "amfi-fundamentals.json")
+AUM_UNIT_DIVISOR = float(os.environ.get("AUM_UNIT_DIVISOR", "100"))   # AMFI reports rupees in lakh; /100 = crore
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+
+def get(path, params=None, referer=""):
+    url = BASE + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json, text/plain, */*",
+                                               "Referer": BASE + "/" + referer})
+    last = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return json.loads(r.read().decode("utf-8", "ignore"))
+        except Exception as e:
+            last = e
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"{url} failed: {last}")
+
+
+def norm_name(n):
+    """Same rule as the web page: 'DSP Large & Mid Cap Fund - Regular Plan - Growth' -> 'dsplargeandmidcap'."""
+    n = str(n or "").lower().split(" - ")[0]
+    n = n.replace("&amp;", "&").replace("&", " and ")
+    n = re.sub(r"\([^)]*\)", " ", n)
+    n = re.sub(r"\b(fund|scheme|plan|option|growth|regular|direct|idcw|dividend)\b", " ", n)
+    return re.sub(r"[^a-z0-9]", "", n)
+
+
+def to_num(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str):
+        s = v.replace(",", "").replace("%", "").strip()
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def walk(o):
+    """Yield every dict found anywhere inside the JSON."""
+    if isinstance(o, dict):
+        yield o
+        for v in o.values():
+            yield from walk(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from walk(v)
+
+
+def name_key(d):
+    for k in d:
+        if re.search(r"scheme.*name|^schemename$|^scheme$|^name$", k, re.I) and isinstance(d[k], str) and d[k].strip():
+            return k
+    return None
+
+
+def amc_of(d):
+    for k, v in d.items():
+        if re.search(r"^(mf|amc|fund ?house|mutual ?fund)(name)?$|mf_?name|amc_?name", k, re.I) and isinstance(v, str):
+            return v
+    return ""
+
+
+def full_key(d, nk):
+    key = norm_name(d[nk])
+    amc = amc_of(d)
+    first = re.sub(r"[^a-z0-9]", "", (amc.lower().split() or [""])[0])
+    if first and not key.startswith(first):
+        key = first + key
+    return key
+
+
+def when(item):
+    """Sort key so the newest financial year / quarter wins, whatever the ids look like."""
+    text = " ".join(str(v) for v in item.values()).lower() if isinstance(item, dict) else str(item).lower()
+    years = [int(y) for y in re.findall(r"20\d\d", text)]
+    months = [(m.start(), i) for i, name in enumerate(MONTHS) for m in re.finditer(name[:3] + r"[a-z]*", text)]
+    last_month = max(months)[1] if months else 0
+    return (max(years) if years else 0, last_month)
+
+
+def list_items(data):
+    data = data.get("data", data) if isinstance(data, dict) else data
+    if isinstance(data, dict):
+        for v in data.values():
+            if isinstance(v, list):
+                return v
+        return []
+    return data if isinstance(data, list) else []
+
+
+def fetch_ter():
+    ref = "ter-of-mf-schemes"
+    today = dt.date.today()
+    fy_start = today.year if today.month >= 4 else today.year - 1
+    for fy in (fy_start, fy_start - 1):
+        months = get("/api/populate-ter-month", {"year": f"{fy}-{fy + 1}"}, ref)
+        months = sorted(list_items(months), key=lambda m: (when(m), str(m.get("MonthNumber", ""))), reverse=True) if months else []
+        for m in months[:3]:
+            month = m.get("MonthNumber")
+            data = get("/api/populate-te-rdata-revised", {"MF_ID": "All", "Month": month, "strCat": "-1", "strType": "-1"}, ref)
+            out = {}
+            sample_printed = False
+            for d in walk(data):
+                nk = name_key(d)
+                if not nk:
+                    continue
+                reg = direct = None
+                for k, v in d.items():
+                    x = to_num(v)
+                    if x is None or not (0 < x < 5):
+                        continue
+                    kl = k.lower()
+                    pri = 2 if "total" in kl else 1 if ("ter" in kl or "expense" in kl) else 0
+                    if not pri:
+                        continue
+                    if "direct" in kl:
+                        if direct is None or pri > direct[0]:
+                            direct = (pri, x)
+                    elif "regular" in kl:
+                        if reg is None or pri > reg[0]:
+                            reg = (pri, x)
+                if reg is None and direct is None:
+                    continue
+                if not sample_printed:
+                    print("TER sample record keys:", list(d.keys())[:14])
+                    sample_printed = True
+                out[full_key(d, nk)] = {"name": d[nk].strip(), "regular": reg and reg[1], "direct": direct and direct[1]}
+            if out:
+                print(f"TER: {len(out)} schemes for {month}")
+                return month, out
+    return None, {}
+
+
+def fetch_aum():
+    ref = "aum-data/average-aum"
+    p = "/api/average-aum-schemewise"
+    years = sorted(list_items(get(p, {"strType": "Categorywise"}, ref)), key=when, reverse=True)
+    for fy in years[:2]:
+        fy_id = fy.get("id")
+        per = get(p, {"strType": "Categorywise", "fyId": fy_id}, ref)
+        periods = per.get("periods") if isinstance(per, dict) and "periods" in per else list_items(per)
+        for pr in sorted(periods or [], key=when, reverse=True)[:4]:
+            data = get(p, {"strType": "Categorywise", "fyId": fy_id, "periodId": pr.get("id"), "MF_ID": "0"}, ref)
+            out = {}
+            sample_printed = False
+            for d in walk(data):
+                nk = name_key(d)
+                if not nk:
+                    continue
+                best = None
+                for k, v in d.items():
+                    x = to_num(v)
+                    if x is None or x <= 0 or not re.search(r"aum", k, re.I):
+                        continue
+                    pri = 2 if re.search(r"average|avg|aaum", k, re.I) else 1
+                    if best is None or pri > best[0]:
+                        best = (pri, x)
+                if best is None:
+                    continue
+                if not sample_printed:
+                    print("AUM sample record keys:", list(d.keys())[:14])
+                    sample_printed = True
+                out[full_key(d, nk)] = {"name": d[nk].strip(), "aum": round(best[1] / AUM_UNIT_DIVISOR, 2)}
+            if out:
+                label = str(pr.get("period") or pr.get("title") or pr.get("id"))
+                print(f"AUM: {len(out)} schemes for {label}")
+                return label, out
+    return None, {}
+
+
+def main():
+    old = {}
+    try:
+        old = json.load(open(OUT_FILE, encoding="utf-8"))
+    except Exception:
+        pass
+
+    ter_month = aum_period = None
+    ter, aum = {}, {}
+    try:
+        ter_month, ter = fetch_ter()
+    except Exception as e:
+        print("TER failed:", e)
+    try:
+        aum_period, aum = fetch_aum()
+    except Exception as e:
+        print("AUM failed:", e)
+
+    if not ter and not aum:
+        sys.exit("Nothing came back from AMFI; keeping the previous file.")
+
+    schemes = {}
+    for key, v in ter.items():
+        schemes.setdefault(key, {"name": v["name"]}).update({"ter_regular": v["regular"], "ter_direct": v["direct"]})
+    for key, v in aum.items():
+        schemes.setdefault(key, {"name": v["name"]})["aum"] = v["aum"]
+
+    # a part that failed today keeps its old numbers
+    if not ter:
+        ter_month = old.get("ter_month")
+        for k, v in (old.get("schemes") or {}).items():
+            if "ter_regular" in v or "ter_direct" in v:
+                schemes.setdefault(k, {"name": v.get("name")}).update({x: v.get(x) for x in ("ter_regular", "ter_direct")})
+    if not aum:
+        aum_period = old.get("aum_period")
+        for k, v in (old.get("schemes") or {}).items():
+            if "aum" in v:
+                schemes.setdefault(k, {"name": v.get("name")})["aum"] = v["aum"]
+
+    both = sum(1 for v in schemes.values() if "aum" in v and ("ter_regular" in v or "ter_direct" in v))
+    print(f"{len(schemes)} schemes in total, {both} with both AUM and TER")
+    top = sorted((v for v in schemes.values() if "aum" in v), key=lambda v: -v["aum"])[:3]
+    print("Largest AUM (check these look right, in Rs crore):", [(v["name"], v["aum"]) for v in top])
+
+    out = {"updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "source": "AMFI",
+           "ter_month": ter_month, "aum_period": aum_period, "count": len(schemes),
+           "schemes": dict(sorted(schemes.items()))}
+    with open(OUT_FILE, "w", encoding="utf-8") as f:
+        json.dump(out, f, separators=(",", ":"))
+    print("Wrote", OUT_FILE)
+
+
+if __name__ == "__main__":
+    main()
