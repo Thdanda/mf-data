@@ -2,25 +2,20 @@ name: Update fund data
 
 on:
   schedule:
-    - cron: "0 14 * * *"      # 7:30 pm IST, every day (AMFI posts NAV and AUM data through the evening)
-  workflow_dispatch:           # run it by hand from the Actions tab
+    - cron: "0 14 * * *"   # daily, 7:30 pm IST
+  workflow_dispatch:       # run by hand from the Actions tab
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
 
 jobs:
   update:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python scripts/fetch_fund_data.py
-      - name: Save results
-        run: |
-          git config user.name "mf-data-bot"
-          git config user.email "mf-data-bot@users.noreply.github.com"
-          git add fund-data.json
-          git diff --staged --quiet || (git commit -m "Update fund data" && git push)
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      script: scripts/fetch_fund_data.py
+      files: fund-data.json fund-data
