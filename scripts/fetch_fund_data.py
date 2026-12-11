@@ -10,12 +10,16 @@ Fund-level values repeat on every plan of a fund, so they are stored once per fu
 """
 import csv, datetime as dt, gzip, io, json, math, os, re, sys, urllib.request
 
+from common import write_json
+
 BASE = "https://api.tigzig.com/mf/v1/download/"
 DETAILS_URL = os.environ.get("DETAILS_URL", BASE + "scheme_details_latest.csv.gz")
 MASTER_URL = os.environ.get("MASTER_URL", BASE + "amfi_nav_master_latest.csv")
 OUT_FILE = os.environ.get("FUND_OUT", "fund-data.json")
 MIN_ROWS = int(os.environ.get("MIN_ROWS", "3000"))      # refuse to publish a clearly broken download
 csv.field_size_limit(sys.maxsize)
+SHARDS = 32                                              # the page downloads one small part instead of the whole file
+SHARD_DIR = os.environ.get("SHARD_DIR", "fund-data")
 LEVELS = ["Low", "Low to Moderate", "Moderate", "Moderately High", "High", "Very High"]
 
 
@@ -57,8 +61,16 @@ def parse_amount(t):
     if not t:
         return None
     m = re.search(r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)", t, re.I) or re.search(r"\b(\d[\d,]{2,})\b", t)
-    v = fnum(m.group(1)) if m else None
+    if not m or is_list(m.group(1)):
+        return None                      # several amounts in one: the page shows the filed wording instead
+    v = fnum(m.group(1))
     return v if v and v > 0 else None
+
+
+def is_list(s):
+    """'100,100,500,500' is a list (daily, weekly, ...), not one hundred billion."""
+    parts = s.strip(",").split(",")
+    return len(parts) > 1 and all(len(p) == 3 and p[0] != "0" and int(p) % 50 == 0 for p in parts)
 
 
 def parse_sip(t):
@@ -80,7 +92,7 @@ def managers(t):
 def risk_level(*vals):
     for v in vals:
         s = str(v or "").strip()
-        if not s:
+        if s.lower() in ("", "-", "none", "na", "n/a"):
             continue
         k = re.sub(r"\s*risk\s*$", "", s, flags=re.I).strip().lower()
         for lvl in LEVELS:
@@ -183,9 +195,18 @@ def main():
 
     out = {"updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
            "source": "AMFI data via api.tigzig.com (scheme details and average AUM)", "funds": funds, "codes": codes}
-    with open(OUT_FILE, "w", encoding="utf-8") as fh:
-        json.dump(out, fh, separators=(",", ":"), ensure_ascii=False)
-    print("Wrote", OUT_FILE, f"{os.path.getsize(OUT_FILE) / 1e6:.2f} MB")
+    write_json(OUT_FILE, out, ensure_ascii=False)
+    write_shards(funds, codes)
+    print("Wrote", OUT_FILE, f"{os.path.getsize(OUT_FILE) / 1e6:.2f} MB and {SHARDS} parts in {SHARD_DIR}/")
+
+
+def write_shards(funds, codes):
+    """Part N holds every scheme code where code % SHARDS == N, plus those funds' details."""
+    os.makedirs(SHARD_DIR, exist_ok=True)
+    for n in range(SHARDS):
+        mine = {c: k for c, k in codes.items() if int(c) % SHARDS == n}
+        write_json(os.path.join(SHARD_DIR, f"{n}.json"), {"codes": mine, "funds": {k: funds[k] for k in set(mine.values())}},
+                   ensure_ascii=False, sort_keys=True)
 
 
 if __name__ == "__main__":

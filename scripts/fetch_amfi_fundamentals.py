@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Weekly job: AUM and expense ratio (TER) for every mutual fund scheme, straight from AMFI.
 
-Writes amfi-fundamentals.json in the repo root, which the web page reads when Kuvera has no data.
+Writes amfi-fundamentals.json in the repo root. (The current explorer page reads fund-data.json instead.)
 
   AUM  : AMFI "Average AUM - scheme wise" (quarterly, same for Regular and Direct plans)
   TER  : AMFI "TER of MF Schemes" (monthly, separate Regular and Direct values)
@@ -13,6 +13,8 @@ import datetime as dt, io, json, os, re, sys, time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import urllib.error, urllib.parse, urllib.request
+
+from common import write_json
 
 BASE = "https://www.amfiindia.com"
 OUT_FILE = os.environ.get("OUT_FILE", "amfi-fundamentals.json")
@@ -409,8 +411,7 @@ def main():
     out = {"updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "source": "AMFI",
            "ter_month": ter_month, "aum_period": aum_period, "count": len(schemes),
            "schemes": dict(sorted(schemes.items()))}
-    with open(OUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(out, f, separators=(",", ":"))
+    write_json(OUT_FILE, out)
     print("Wrote", OUT_FILE)
 
 

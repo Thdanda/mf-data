@@ -7,8 +7,10 @@ There is no free official star rating, so this works one out from NAV history (m
   fifths: top fifth = 5, next = 4, and so on. A category needs at least 6 funds with 3 years of history.
 Reads fund-data.json (from fetch_fund_data.py) and writes fund-ratings.json. Not investment advice.
 """
-import datetime as dt, json, math, os, sys, urllib.request
+import datetime as dt, json, math, os, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from common import write_json
 
 DATA_FILE = os.environ.get("FUND_OUT", "fund-data.json")
 OUT_FILE = os.environ.get("RATING_OUT", "fund-ratings.json")
@@ -33,6 +35,7 @@ def get_nav(code):
                 break
             except Exception:
                 j = None
+                time.sleep(3 * (attempt + 1))    # an immediate retry only hits the same busy server
         if not j:
             return None
     out = []
@@ -52,6 +55,8 @@ def metrics(series):
     if len(series) < 200:
         return None
     last_d, last_v = series[-1]
+    if (dt.date.today() - last_d).days > 30:   # closed or merged fund: old returns must not be ranked
+        return None
 
     def at(years):
         target = last_d - dt.timedelta(days=int(365.25 * years))
@@ -129,8 +134,7 @@ def main():
             ratings[keys[i]] = {"s": stars, "n": len(keys), "c": cat}
     out = {"updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
            "method": "Calculated: 50% risk-adjusted 3Y return, 25% 3Y CAGR, 25% 5Y CAGR, ranked within SEBI sub-category", "ratings": ratings}
-    with open(OUT_FILE, "w", encoding="utf-8") as fh:
-        json.dump(out, fh, separators=(",", ":"))
+    write_json(OUT_FILE, out)
     dist = {s: sum(1 for r in ratings.values() if r["s"] == s) for s in range(1, 6)}
     print(f"Wrote {OUT_FILE}: {len(ratings)} funds rated in {len(by_cat)} categories; stars {dist}")
 

@@ -11,6 +11,8 @@ Files in the repo root:
 import csv, datetime as dt, io, json, os, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from common import write_json
+
 STOCKS_URL = os.environ.get("STOCKS_URL", "https://jagadeeshkmanne.github.io/capital-friends-india-mf-data/v1/latest/stocks.json")
 OUT_FILE = os.environ.get("OUT_FILE", "stock-fundamentals.json")
 MAP_FILE = os.environ.get("MAP_FILE", "symbol-map.json")
@@ -54,6 +56,7 @@ def nse_symbols():
 
 
 def search_symbol(yf, isin):
+    """The symbol, "" if Yahoo has none, or None if the look-up itself failed (try again next run)."""
     try:
         quotes = yf.Search(isin, max_results=6).quotes
     except Exception:
@@ -62,7 +65,7 @@ def search_symbol(yf, isin):
         for q in quotes or []:
             if str(q.get("symbol", "")).endswith(suffix):
                 return q["symbol"]
-    return None
+    return ""
 
 
 def number(v, lo, hi):
@@ -80,7 +83,8 @@ def get_numbers(yf, sym):
             # Yahoo omits dividendRate for stocks that pay nothing; yield = annual dividend / price
             dy = None
             if isinstance(price, (int, float)) and price > 0:
-                dy = round(min((info.get("dividendRate") or 0) / price * 100, 30), 2)
+                dy = round((info.get("dividendRate") or 0) / price * 100, 2)
+                dy = dy if 0 <= dy < 30 else None    # implausible: leave blank rather than show a made-up cap
             return {"pe": pe, "pb": pb, "dy": dy, "t": TODAY.isoformat()}
         except Exception:
             time.sleep(1.5 * (attempt + 1))
@@ -108,10 +112,12 @@ def main():
         for isin in [i for i in missing if i not in smap]:
             if searched >= SEARCH_LIMIT:
                 break
-            smap[isin] = search_symbol(yf, isin) or ""
+            symbol = search_symbol(yf, isin)
+            if symbol is not None:
+                smap[isin] = symbol
             searched += 1
         print(f"Symbols: {len(missing)} new, {searched} looked up by search")
-    json.dump(smap, open(MAP_FILE, "w"), indent=0, sort_keys=True)
+    write_json(MAP_FILE, smap, separators=(",", ": "), indent=0, sort_keys=True)
 
     old = load_json(OUT_FILE, {}).get("stocks", {})
     todo = {s["isin"]: smap[s["isin"]] for s in stocks if smap.get(s["isin"])}
@@ -140,8 +146,7 @@ def main():
     merged.update(fresh)
     out = {"updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "source": "Yahoo Finance via yfinance",
            "count": len(merged), "stocks": dict(sorted(merged.items()))}
-    with open(OUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(out, f, separators=(",", ":"))
+    write_json(OUT_FILE, out)
     print("Wrote", OUT_FILE, len(merged), "stocks")
 
 
